@@ -35,6 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Build the release Dockerfile
+        id: release-build
         shell: bash
         run: |
           set -euo pipefail
@@ -92,8 +93,8 @@ jobs:
           test "$(docker exec "$container" php -r 'echo hash_file("sha256", "server.php");')" = "$router_sha"
           php_version="$(docker exec "$container" php -r 'echo PHP_VERSION;')"
           test "$php_version" = "$EXPECTED_PHP"
-          docker top "$container" -eo args > "$EVIDENCE/processes.txt"
-          grep -Eq '^[[:space:]]*php -S 0\.0\.0\.0:8080 -t public server\.php[[:space:]]*$' "$EVIDENCE/processes.txt"
+          docker top "$container" -eo pid,args > "$EVIDENCE/processes.txt"
+          grep -Eq '^[[:space:]]*[0-9]+[[:space:]]+php -S 0\.0\.0\.0:8080 -t public server\.php[[:space:]]*$' "$EVIDENCE/processes.txt"
           {
             printf 'release_image_id=%s\n' "$image_id"
             printf 'router_sha256=%s\n' "$router_sha"
@@ -106,6 +107,7 @@ jobs:
           docker exec "$container" php tests/Smoke/p0-container.php |& tee "$EVIDENCE/http-smoke.txt"
 
       - name: Run the complete PHPUnit suite in a test image based on the release image
+        if: ${{ !cancelled() && steps.release-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
