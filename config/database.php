@@ -2,6 +2,12 @@
 
 use Illuminate\Support\Str;
 
+$default = env('DB_CONNECTION', 'sqlite');
+
+if ($default === 'pgsql' && filled(env('DB_URL'))) {
+    throw new RuntimeException('DB_URL is unsupported for PostgreSQL. Use the individual DB connection settings.');
+}
+
 return [
 
     /*
@@ -16,7 +22,7 @@ return [
     |
     */
 
-    'default' => env('DB_CONNECTION', 'sqlite'),
+    'default' => $default,
 
     /*
     |--------------------------------------------------------------------------
@@ -85,7 +91,6 @@ return [
 
         'pgsql' => [
             'driver' => 'pgsql',
-            'url' => env('DB_URL'),
             'host' => env('DB_HOST', '127.0.0.1'),
             'port' => env('DB_PORT', '5432'),
             'database' => env('DB_DATABASE', 'laravel'),
@@ -95,7 +100,7 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'search_path' => 'public',
-            'sslmode' => 'prefer',
+            'sslmode' => 'require',
         ],
 
         'sqlsrv' => [

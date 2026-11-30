@@ -1,0 +1,169 @@
+name: Recovery guard PostgreSQL TLS verification
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-recovery-mandatory-postgres-tls
+  cancel-in-progress: true
+
+jobs:
+  strict-guard:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'review/dev-recovery-mandatory-postgres-tls'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+      GUARD_BASE: 58a396288a380353ce002eca72d3e8eef6723876
+      PHP_BASE: docker.io/library/php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a
+      PG_IMAGE: postgres:17-bookworm
+      IMAGE: empk-strict-guard:${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the exact successor revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and verify the recovery image
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$GUARD_BASE" "$SOURCE_SHA"
+          git diff --exit-code "$GUARD_BASE" "$SOURCE_SHA" -- Dockerfile server.php \
+            tests/Smoke/dev-recovery-container.php tests/Smoke/dev-recovery.mjs
+          evidence="$RUNNER_TEMP/empk-strict-guard-evidence"
+          context="$RUNNER_TEMP/empk-strict-guard-source"
+          mkdir -p "$evidence" "$context"
+          archive="$RUNNER_TEMP/empk-strict-guard.tar"
+          git archive --format=tar --output="$archive" "$SOURCE_SHA"
+          test "$(git get-tar-commit-id < "$archive")" = "$SOURCE_SHA"
+          tar -xf "$archive" -C "$context"
+          for excluded in .git .env .env.testing auth.json vendor bootstrap/cache/config.php; do
+            test ! -e "$context/$excluded"
+          done
+          docker buildx build --load --pull --progress plain \
+            --build-context "php:8.3-cli=docker-image://$PHP_BASE" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$IMAGE" "$context" |& tee "$evidence/docker-build.txt"
+          test "$(docker image inspect "$IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          entrypoint="$(docker image inspect "$IMAGE" --format '{{json .Config.Entrypoint}}')"
+          cmd="$(docker image inspect "$IMAGE" --format '{{json .Config.Cmd}}')"
+          test "$entrypoint" = '["docker-php-entrypoint"]'
+          test "$cmd" = '["sh","-c","php -S 0.0.0.0:${PORT} -t public server.php"]'
+          php_version="$(docker run --rm --network none "$IMAGE" php -r 'echo PHP_VERSION;')"
+          test "$php_version" = '8.3.37'
+          router_sha="$(sha256sum "$context/server.php" | cut -d ' ' -f 1)"
+          test "$(docker run --rm --network none "$IMAGE" php -r 'echo hash_file("sha256", "server.php");')" = "$router_sha"
+          {
+            printf 'source_commit=%s\n' "$SOURCE_SHA"
+            printf 'guard_base=%s\n' "$GUARD_BASE"
+            printf 'source_archive_sha256=%s\n' "$(sha256sum "$archive" | cut -d ' ' -f 1)"
+            printf 'release_image=%s\n' "$(docker image inspect "$IMAGE" --format '{{.Id}}')"
+            printf 'docker_engine=%s\n' "$(docker version --format '{{.Server.Version}}')"
+            printf 'php_version=%s\n' "$php_version"
+            printf 'router_sha256=%s\n' "$router_sha"
+            printf 'image_command=%s\n' "$cmd"
+          } | tee "$evidence/provenance.txt"
+
+      - name: Verify Laravel PDO with TLS, without TLS, and with a database URL override
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/empk-strict-guard-evidence"
+          network=empk-guard-fixtures
+          tls=empk-fixture-tls
+          plain=empk-fixture-plain
+          certs="$(mktemp -d "$RUNNER_TEMP/empk-fixture-certs.XXXXXX")"
+          docker network create --internal "$network" >/dev/null
+          trap 'docker rm -f "$tls" "$plain" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null' EXIT
+          test "$(docker network inspect "$network" --format '{{.Internal}}')" = true
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$tls" \
+            -keyout "$certs/server.key" -out "$certs/server.crt" 2>/dev/null
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          pg_env=(--env POSTGRES_PASSWORD --env POSTGRES_USER=empk_fixture --env POSTGRES_DB=empk_fixture)
+          docker run --detach --name "$tls" --network "$network" "${pg_env[@]}" \
+            --mount "type=bind,source=$certs,target=/fixture-certs,readonly" \
+            --entrypoint bash "$PG_IMAGE" -ec '
+              install -d -m 0700 -o postgres -g postgres /tmp/fixture-tls
+              install -m 0600 -o postgres -g postgres /fixture-certs/server.key /tmp/fixture-tls/server.key
+              install -m 0644 -o postgres -g postgres /fixture-certs/server.crt /tmp/fixture-tls/server.crt
+              exec docker-entrypoint.sh postgres -c ssl=on \
+                -c ssl_cert_file=/tmp/fixture-tls/server.crt -c ssl_key_file=/tmp/fixture-tls/server.key
+            ' >/dev/null
+          docker run --detach --name "$plain" --network "$network" "${pg_env[@]}" \
+            "$PG_IMAGE" postgres -c ssl=off >/dev/null
+          for fixture in "$tls" "$plain"; do
+            for attempt in {1..60}; do
+              if docker exec "$fixture" pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_fixture; then break; fi
+              sleep 0.5
+            done
+            docker exec "$fixture" pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_fixture
+            test "$(docker inspect "$fixture" --format '{{.HostConfig.NetworkMode}}')" = "$network"
+          done
+          export DB_PASSWORD="$POSTGRES_PASSWORD"
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          run_probe() {
+            local mode="$1" host="$2" url="${3:-}"
+            docker run --rm --network "$network" \
+              --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+              --env DB_CONNECTION=pgsql --env "DB_HOST=$host" --env DB_PORT=5432 \
+              --env DB_DATABASE=empk_fixture --env DB_USERNAME=empk_fixture --env DB_PASSWORD \
+              --env "DB_URL=$url" --env DB_SSLMODE=prefer --env PGGSSENCMODE=disable \
+              --env SESSION_DRIVER=array --env CACHE_STORE=array --env MAIL_MAILER=array \
+              "$IMAGE" php tests/Smoke/guard-postgres-tls.php "$mode"
+          }
+          {
+            printf 'postgres_image=%s\n' "$(docker image inspect "$PG_IMAGE" --format '{{.Id}}')"
+            docker exec "$tls" postgres --version
+            run_probe require-tls "$tls"
+            run_probe prefer-control "$plain"
+            run_probe require-reject "$plain"
+            run_probe reject-db-url "$tls" 'pgsql://empk-fixture-tls/empk_fixture?sslmode=disable'
+          } |& tee "$evidence/postgres-tls.txt"
+
+      - name: Run the existing guard and Filament HTTP regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/empk-strict-guard-evidence"
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          guard="$(docker run --detach --network none \
+            --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+            --env APP_URL=http://127.0.0.1:8080 --env DB_CONNECTION=sqlite \
+            --env DB_DATABASE=/tmp/empk-recovery-ci.sqlite --env DB_URL= \
+            --env SESSION_DRIVER=array --env CACHE_STORE=array \
+            --env QUEUE_CONNECTION=sync --env MAIL_MAILER=array "$IMAGE")"
+          node_container=
+          trap 'docker rm -f "$guard" >/dev/null; if [[ -n "$node_container" ]]; then docker rm "$node_container" >/dev/null; fi' EXIT
+          test "$(docker inspect "$guard" --format '{{.HostConfig.NetworkMode}}')" = none
+          docker exec "$guard" php tests/Smoke/dev-recovery-container.php |& tee "$evidence/guard-http.txt"
+          # Mount a test runner into a fresh copy of the same PHP image.
+          node_container="$(docker create --network none node:22-bookworm-slim)"
+          node="$RUNNER_TEMP/empk-fixture-node"
+          docker cp "$node_container:/usr/local/bin/node" "$node"
+          docker run --rm --network none \
+            --mount "type=bind,source=$node,target=/usr/local/bin/node,readonly" \
+            "$IMAGE" node tests/Smoke/dev-recovery.mjs |& tee "$evidence/filament-http.txt"
+
+      - name: Retain build and test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dev-recovery-tls-evidence-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/empk-strict-guard-evidence/
+          if-no-files-found: error
+          retention-days: 14
