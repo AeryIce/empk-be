@@ -27,8 +27,6 @@ jobs:
       EXPECTED_PHP: 8.3.37
       RELEASE_IMAGE: empk-p0-ci:${{ github.event.pull_request.head.sha }}
       TEST_IMAGE: empk-p0-phpunit:${{ github.event.pull_request.head.sha }}
-      EVIDENCE: ${{ runner.temp }}/empk-p0-evidence
-      BUILD_CONTEXT: ${{ runner.temp }}/empk-p0-build
     steps:
       - name: Check out the exact PR head
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -42,6 +40,9 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          EVIDENCE="$RUNNER_TEMP/empk-p0-evidence"
+          BUILD_CONTEXT="$RUNNER_TEMP/empk-p0-build"
+          printf 'EVIDENCE=%s\nBUILD_CONTEXT=%s\n' "$EVIDENCE" "$BUILD_CONTEXT" >> "$GITHUB_ENV"
           mkdir -p "$EVIDENCE" "$BUILD_CONTEXT"
           archive="$RUNNER_TEMP/empk-p0-source.tar"
           git archive --format=tar --output="$archive" "$SOURCE_SHA"
