@@ -1,0 +1,157 @@
+name: P0 backend Docker PHP 8.3 verification
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p0-backend-php83-pr-14
+  cancel-in-progress: true
+
+jobs:
+  docker-php83:
+    if: >-
+      github.event.pull_request.number == 14 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'review/issue-12-13-self-service'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+      # PHP base image recorded in the Railway DEV guard's Docker build.
+      PHP_BASE: docker.io/library/php:8.3-cli@sha256:a59cecda6bd7ba9b117d3f1047963fdd6e04f8a87012401831ef3caf44324f9a
+      EXPECTED_PHP: 8.3.37
+      RELEASE_IMAGE: empk-p0-ci:${{ github.event.pull_request.head.sha }}
+      TEST_IMAGE: empk-p0-phpunit:${{ github.event.pull_request.head.sha }}
+      EVIDENCE: ${{ runner.temp }}/empk-p0-evidence
+      BUILD_CONTEXT: ${{ runner.temp }}/empk-p0-build
+    steps:
+      - name: Check out the exact PR head
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Build the release Dockerfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p "$EVIDENCE" "$BUILD_CONTEXT"
+          archive="$RUNNER_TEMP/empk-p0-source.tar"
+          git archive --format=tar --output="$archive" "$SOURCE_SHA"
+          test "$(git get-tar-commit-id < "$archive")" = "$SOURCE_SHA"
+          tar -xf "$archive" -C "$BUILD_CONTEXT"
+          for excluded in .git .env .env.testing auth.json vendor bootstrap/cache/config.php; do
+            test ! -e "$BUILD_CONTEXT/$excluded"
+          done
+          {
+            printf 'source_commit=%s\n' "$SOURCE_SHA"
+            printf 'source_archive_sha256=%s\n' "$(sha256sum "$archive" | cut -d ' ' -f 1)"
+            printf 'php_base=%s\n' "$PHP_BASE"
+            printf 'dockerfile_sha256=%s\n' "$(sha256sum "$BUILD_CONTEXT/Dockerfile" | cut -d ' ' -f 1)"
+            printf 'composer_lock_sha256=%s\n' "$(sha256sum "$BUILD_CONTEXT/composer.lock" | cut -d ' ' -f 1)"
+          } | tee "$EVIDENCE/provenance.txt"
+
+          docker buildx build --load --pull --progress plain \
+            --build-context "php:8.3-cli=docker-image://$PHP_BASE" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$RELEASE_IMAGE" "$BUILD_CONTEXT" |& tee "$EVIDENCE/docker-build.txt"
+
+      - name: Smoke-test the release image on container loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_id="$(docker image inspect "$RELEASE_IMAGE" --format '{{.Id}}')"
+          test "$(docker image inspect "$image_id" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          entrypoint="$(docker image inspect "$image_id" --format '{{json .Config.Entrypoint}}')"
+          cmd="$(docker image inspect "$image_id" --format '{{json .Config.Cmd}}')"
+          test "$entrypoint" = '["docker-php-entrypoint"]'
+          test "$cmd" = '["sh","-c","php -S 0.0.0.0:${PORT} -t public server.php"]'
+
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          container="$(docker run --detach --network none \
+            --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+            --env APP_URL=http://127.0.0.1:8080 \
+            --env DB_CONNECTION=sqlite --env DB_DATABASE=/tmp/empk-p0-smoke.sqlite --env DB_URL= \
+            --env SESSION_DRIVER=array --env CACHE_STORE=array \
+            --env QUEUE_CONNECTION=sync --env MAIL_MAILER=array \
+            "$image_id")"
+          unset APP_KEY
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          test "$(docker inspect "$container" --format '{{.Image}}')" = "$image_id"
+          test "$(docker inspect "$container" --format '{{.HostConfig.NetworkMode}}')" = 'none'
+
+          router_sha="$(sha256sum "$BUILD_CONTEXT/server.php" | cut -d ' ' -f 1)"
+          test "$(docker exec "$container" php -r 'echo hash_file("sha256", "server.php");')" = "$router_sha"
+          php_version="$(docker exec "$container" php -r 'echo PHP_VERSION;')"
+          test "$php_version" = "$EXPECTED_PHP"
+          docker top "$container" -eo args > "$EVIDENCE/processes.txt"
+          grep -Eq '^[[:space:]]*php -S 0\.0\.0\.0:8080 -t public server\.php[[:space:]]*$' "$EVIDENCE/processes.txt"
+          {
+            printf 'release_image_id=%s\n' "$image_id"
+            printf 'router_sha256=%s\n' "$router_sha"
+            printf 'php_version=%s\n' "$php_version"
+            printf 'image_entrypoint=%s\n' "$entrypoint"
+            printf 'image_cmd=%s\n' "$cmd"
+            printf 'http_container_network=none\n'
+          } | tee -a "$EVIDENCE/provenance.txt"
+
+          docker exec "$container" php tests/Smoke/p0-container.php |& tee "$EVIDENCE/http-smoke.txt"
+
+      - name: Run the complete PHPUnit suite in a test image based on the release image
+        shell: bash
+        run: |
+          set -euo pipefail
+          empty_context="$(mktemp -d "$RUNNER_TEMP/empk-p0-phpunit.XXXXXX")"
+          # Add the locked dev packages in a throwaway layer. The release image stays pristine.
+          docker build --progress plain --file - --build-arg "P0_IMAGE=$RELEASE_IMAGE" \
+            --tag "$TEST_IMAGE" "$empty_context" <<'DOCKERFILE'
+          ARG P0_IMAGE
+          FROM ${P0_IMAGE}
+          RUN composer install --prefer-dist --no-interaction --no-scripts --optimize-autoloader
+          DOCKERFILE
+          test "$(docker run --rm --network none "$TEST_IMAGE" php -r 'echo PHP_VERSION;')" = "$EXPECTED_PHP"
+          test_image_id="$(docker image inspect "$TEST_IMAGE" --format '{{.Id}}')"
+          {
+            printf 'phpunit_image_id=%s\n' "$test_image_id"
+            printf 'phpunit_container_network=none\n'
+            printf 'phpunit_database=sqlite::memory:\n'
+          } | tee -a "$EVIDENCE/provenance.txt"
+
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          docker run --rm --network none --mount "type=bind,source=$EVIDENCE,target=/evidence" \
+            --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+            --env APP_URL=http://127.0.0.1 \
+            --env DB_CONNECTION=sqlite --env DB_DATABASE=:memory: --env DB_URL= \
+            --env SESSION_DRIVER=array --env CACHE_STORE=array \
+            --env QUEUE_CONNECTION=sync --env MAIL_MAILER=array \
+            "$test_image_id" php vendor/bin/phpunit --do-not-cache-result \
+            --log-junit /evidence/phpunit.xml |& tee "$EVIDENCE/phpunit.txt"
+
+      - name: Summarize evidence
+        if: always()
+        shell: bash
+        run: |
+          {
+            printf '### P0 backend Docker PHP 8.3 verification\n\n'
+            echo '~~~text'
+            for file in provenance.txt http-smoke.txt phpunit.txt; do
+              if test -f "$EVIDENCE/$file"; then cat "$EVIDENCE/$file"; fi
+            done
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain build and test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: p0-backend-php83-evidence-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/empk-p0-evidence/
+          if-no-files-found: error
+          retention-days: 14
