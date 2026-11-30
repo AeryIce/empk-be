@@ -54,6 +54,7 @@ jobs:
           done
           {
             printf 'source_commit=%s\n' "$SOURCE_SHA"
+            printf 'docker_engine=%s\n' "$(docker version --format '{{.Server.Version}}')"
             printf 'source_archive_sha256=%s\n' "$(sha256sum "$archive" | cut -d ' ' -f 1)"
             printf 'php_base=%s\n' "$PHP_BASE"
             printf 'dockerfile_sha256=%s\n' "$(sha256sum "$BUILD_CONTEXT/Dockerfile" | cut -d ' ' -f 1)"
@@ -137,6 +138,63 @@ jobs:
             "$test_image_id" php vendor/bin/phpunit --do-not-cache-result \
             --log-junit /evidence/phpunit.xml |& tee "$EVIDENCE/phpunit.txt"
 
+      - name: Verify Laravel PDO with TLS, without TLS, and with a database URL override
+        if: ${{ !cancelled() && steps.release-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PG_IMAGE=postgres:17-bookworm
+          network=empk-p0-fixtures
+          tls=empk-fixture-tls
+          plain=empk-fixture-plain
+          certs="$(mktemp -d "$RUNNER_TEMP/empk-fixture-certs.XXXXXX")"
+          docker network create --internal "$network" >/dev/null
+          trap 'docker rm -fv "$tls" "$plain" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null' EXIT
+          test "$(docker network inspect "$network" --format '{{.Internal}}')" = true
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$tls" \
+            -keyout "$certs/server.key" -out "$certs/server.crt" 2>/dev/null
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          pg_env=(--env POSTGRES_PASSWORD --env POSTGRES_USER=empk_fixture --env POSTGRES_DB=empk_fixture)
+          docker run --detach --name "$tls" --network "$network" "${pg_env[@]}" \
+            --mount "type=bind,source=$certs,target=/fixture-certs,readonly" \
+            --entrypoint bash "$PG_IMAGE" -ec '
+              install -d -m 0700 -o postgres -g postgres /tmp/fixture-tls
+              install -m 0600 -o postgres -g postgres /fixture-certs/server.key /tmp/fixture-tls/server.key
+              install -m 0644 -o postgres -g postgres /fixture-certs/server.crt /tmp/fixture-tls/server.crt
+              exec docker-entrypoint.sh postgres -c ssl=on \
+                -c ssl_cert_file=/tmp/fixture-tls/server.crt -c ssl_key_file=/tmp/fixture-tls/server.key
+            ' >/dev/null
+          docker run --detach --name "$plain" --network "$network" "${pg_env[@]}" \
+            "$PG_IMAGE" postgres -c ssl=off >/dev/null
+          for fixture in "$tls" "$plain"; do
+            for attempt in {1..60}; do
+              if docker exec "$fixture" pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_fixture; then break; fi
+              sleep 0.5
+            done
+            docker exec "$fixture" pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_fixture
+            test "$(docker inspect "$fixture" --format '{{.HostConfig.NetworkMode}}')" = "$network"
+          done
+          export DB_PASSWORD="$POSTGRES_PASSWORD"
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          run_probe() {
+            local mode="$1" host="$2" url="${3:-}"
+            docker run --rm --network "$network" \
+              --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+              --env DB_CONNECTION=pgsql --env "DB_HOST=$host" --env DB_PORT=5432 \
+              --env DB_DATABASE=empk_fixture --env DB_USERNAME=empk_fixture --env DB_PASSWORD \
+              --env "DB_URL=$url" --env DB_SSLMODE=prefer --env PGGSSENCMODE=disable \
+              --env SESSION_DRIVER=array --env CACHE_STORE=array --env MAIL_MAILER=array \
+              "$RELEASE_IMAGE" php tests/Smoke/postgres-tls.php "$mode"
+          }
+          {
+            printf 'postgres_image=%s\n' "$(docker image inspect "$PG_IMAGE" --format '{{.Id}}')"
+            docker exec "$tls" postgres --version
+            run_probe require-tls "$tls"
+            run_probe prefer-control "$plain"
+            run_probe require-reject "$plain"
+            run_probe reject-db-url "$tls" 'pgsql://empk-fixture-tls/empk_fixture?sslmode=disable'
+          } |& tee "$EVIDENCE/postgres-tls.txt"
+
       - name: Summarize evidence
         if: always()
         shell: bash
@@ -144,7 +202,7 @@ jobs:
           {
             printf '### P0 backend Docker PHP 8.3 verification\n\n'
             echo '~~~text'
-            for file in provenance.txt http-smoke.txt phpunit.txt; do
+            for file in provenance.txt http-smoke.txt phpunit.txt postgres-tls.txt; do
               if test -f "$EVIDENCE/$file"; then cat "$EVIDENCE/$file"; fi
             done
             echo '~~~'
