@@ -1,0 +1,88 @@
+name: P1 staff portal verification
+
+on:
+  pull_request:
+    branches: [review/issue-12-13-self-service]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p1-staff-portal-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  portal:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/p1-staff-portal-be-mvp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+      IMAGE: empk-p1-test
+    steps:
+      - name: Check out the pinned PR head
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Build PHP 8.3 test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          context="$(mktemp -d)"
+          git archive "$SOURCE_SHA" | tar -xf - -C "$context"
+          docker build -t empk-p1-release "$context"
+          docker build -t "$IMAGE" --file - "$context" <<'DOCKERFILE'
+          FROM empk-p1-release
+          RUN composer install --prefer-dist --no-interaction --no-scripts --optimize-autoloader
+          DOCKERFILE
+          docker run --rm --network none "$IMAGE" php -r 'exit(PHP_VERSION_ID >= 80300 && PHP_VERSION_ID < 80400 ? 0 : 1);'
+
+      - name: Run the full PHPUnit suite with SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          docker run --rm --network none --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+            --env DB_CONNECTION=sqlite --env DB_DATABASE=:memory: --env DB_URL= \
+            --env SESSION_DRIVER=array --env CACHE_STORE=array --env QUEUE_CONNECTION=sync --env MAIL_MAILER=array \
+            "$IMAGE" php vendor/bin/phpunit --do-not-cache-result
+
+      - name: Run concurrent HTTP saves on disposable PostgreSQL 17 with TLS
+        shell: bash
+        run: |
+          set -euo pipefail
+          network=empk-p1-fixtures
+          docker network create --internal "$network"
+          trap 'docker rm -fv p1-postgres >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null' EXIT
+          certs="$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=p1-postgres' \
+            -keyout "$certs/server.key" -out "$certs/server.crt" 2>/dev/null
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          docker run -d --name p1-postgres --network "$network" \
+            --env POSTGRES_PASSWORD --env POSTGRES_USER=empk_fixture --env POSTGRES_DB=empk_p1_fixture \
+            --mount "type=bind,source=$certs,target=/fixture-certs,readonly" \
+            --entrypoint bash postgres:17-bookworm -ec '
+              install -d -m 0700 -o postgres -g postgres /tmp/fixture-tls
+              install -m 0600 -o postgres -g postgres /fixture-certs/server.key /tmp/fixture-tls/server.key
+              install -m 0644 -o postgres -g postgres /fixture-certs/server.crt /tmp/fixture-tls/server.crt
+              exec docker-entrypoint.sh postgres -c ssl=on \
+                -c ssl_cert_file=/tmp/fixture-tls/server.crt -c ssl_key_file=/tmp/fixture-tls/server.key'
+          for attempt in {1..60}; do
+            if docker exec p1-postgres pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_p1_fixture; then break; fi
+            sleep 0.5
+          done
+          docker exec p1-postgres pg_isready -q -h 127.0.0.1 -U empk_fixture -d empk_p1_fixture
+          docker exec p1-postgres postgres --version
+          export DB_PASSWORD="$POSTGRES_PASSWORD" APP_KEY="base64:$(openssl rand -base64 32)"
+          docker run --rm --network "$network" --env APP_KEY --env APP_ENV=testing --env APP_DEBUG=false \
+            --env DB_CONNECTION=pgsql --env DB_HOST=p1-postgres --env DB_PORT=5432 \
+            --env DB_DATABASE=empk_p1_fixture --env DB_USERNAME=empk_fixture --env DB_PASSWORD --env DB_URL= \
+            --env PGGSSENCMODE=disable --env SESSION_DRIVER=array --env CACHE_STORE=array \
+            --env QUEUE_CONNECTION=sync --env MAIL_MAILER=array \
+            "$IMAGE" php tests/Smoke/staff-concurrency.php

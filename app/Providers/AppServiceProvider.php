@@ -8,9 +8,12 @@ use App\Models\School;
 use App\Models\User;
 use App\Policies\PanelContentPolicy;
 use Illuminate\Auth\Events\Logout;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\URL;
 
@@ -38,6 +41,17 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(NewsPost::class, PanelContentPolicy::class);
         Gate::define('view-panel-diagnostics', fn (User $user): bool => $user->isPanelModerator());
         Gate::define('manage-school-internals', fn (User $user): bool => $user->isPanelModerator());
+
+        RateLimiter::for('staff-entry', function (Request $request): array {
+            $limits = [Limit::perMinute(120)->by('bff:'.$request->ip())];
+            if ($request->isMethod('POST')) {
+                $field = $request->is('api/staff/session') ? 'email' : 'token';
+                $value = $request->input($field);
+                $limits[] = Limit::perMinute(8)->by($field.':'.hash('sha256', is_string($value) ? strtolower($value) : 'invalid'));
+            }
+
+            return $limits;
+        });
 
         Event::listen(function (Logout $event): void {
             if ($event->guard === 'web' && $event->user instanceof User) {

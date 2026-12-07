@@ -1,0 +1,355 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Filament\Resources\StaffInvitationResource\Pages\ListStaffInvitations;
+use App\Models\Foundation;
+use App\Models\OrganizationMembership;
+use App\Models\ProfileRevision;
+use App\Models\School;
+use App\Models\StaffInvitation;
+use App\Models\User;
+use App\Staff\Invitations;
+use App\Staff\Scope;
+use Filament\Facades\Filament;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Hash;
+use Livewire\Livewire;
+use Tests\TestCase;
+
+class StaffPortalTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const ROOT = '/api/staff';
+
+    private const ORIGIN = 'https://portal.example.test';
+
+    private const PASSWORD = 'Synthetic passphrase 239!';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['staff.bff_key' => str_repeat('s', 40), 'staff.origin' => self::ORIGIN]);
+    }
+
+    public function test_bff_boundary_csrf_and_isolated_session(): void
+    {
+        $admin = $this->supervisor();
+        $this->getJson(self::ROOT.'/me/scopes')->assertUnauthorized()->assertHeaderContains('Cache-Control', 'no-store');
+        $this->actingAs($admin, 'web')->getJson(self::ROOT.'/me/scopes', $this->headers())->assertUnauthorized();
+        $this->postJson(self::ROOT.'/session', $this->credentials($admin), $this->headers())->assertStatus(419);
+        $headers = $this->guest();
+        $this->postJson(self::ROOT.'/session', $this->credentials($admin), array_replace($headers, ['Origin' => 'https://other.test']))->assertStatus(419);
+        $this->postJson(self::ROOT.'/session', $this->credentials($admin), $headers)->assertCreated()->assertHeaderContains('Cache-Control', 'no-store');
+        $this->getJson(self::ROOT.'/unknown', $this->headers())->assertNotFound()->assertHeaderContains('Cache-Control', 'no-store');
+    }
+
+    public function test_expired_and_revoked_portal_sessions_are_denied(): void
+    {
+        $admin = $this->supervisor();
+        $headers = $this->login($admin);
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertJsonPath('audience', 'supervisor');
+        $this->deleteJson(self::ROOT.'/session', [], $headers)->assertNoContent();
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertUnauthorized();
+
+        $headers = $this->login($admin);
+        $this->travel(31)->minutes();
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertUnauthorized();
+    }
+
+    public function test_staff_and_panel_capabilities_stay_separate(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $staff = $this->user();
+        $this->assign($staff, 'school', $school->id, $admin);
+        $this->assertFalse($staff->canAccessPanel(Filament::getPanel('admin')));
+        $headers = $this->login($staff);
+        $this->getJson(self::ROOT.'/supervisor/summary', $headers)->assertForbidden();
+        $this->postJson(self::ROOT.'/supervisor/invitations', [], $headers)->assertForbidden();
+        $this->actingAs($staff, 'web')->get('/admin')->assertForbidden();
+
+        foreach ([$admin, $this->supervisor('super_moderator')] as $reviewer) {
+            $headers = $this->login($reviewer);
+            $this->getJson(self::ROOT.'/supervisor/summary', $headers)->assertOk()->assertJsonPath('school.unreviewed', 1);
+            $this->getJson(self::ROOT.'/supervisor/statuses?kind=school&status=unreviewed', $headers)->assertOk()->assertJsonPath('total', 1);
+            $this->getJson(self::ROOT."/supervisor/scopes/school/{$school->id}/preview", $headers)->assertOk()->assertJsonPath('read_only', true);
+            $this->patchJson(self::ROOT."/scopes/school/{$school->id}/draft", $this->draft(), $this->version($headers, 0))->assertForbidden();
+        }
+    }
+
+    public function test_scope_idor_and_foundation_child_access_rules(): void
+    {
+        $foundation = $this->foundation();
+        $one = $this->school('one', $foundation);
+        $two = $this->school('two', $foundation);
+        $admin = $this->supervisor();
+        $tu = $this->user();
+        $lpk = $this->user();
+        $this->assign($tu, 'school', $one->id, $admin);
+        $this->assign($lpk, 'foundation', $foundation->id, $admin);
+        $tuHeaders = $this->login($tu);
+
+        foreach (["school/{$two->id}", "foundation/{$foundation->id}"] as $scope) {
+            $url = self::ROOT."/scopes/$scope";
+            foreach (['profile', 'preview', 'revisions'] as $path) {
+                $this->getJson("$url/$path", $tuHeaders)->assertNotFound()->assertHeaderContains('Cache-Control', 'no-store');
+            }
+            $this->patchJson("$url/draft", $this->draft(), $this->version($tuHeaders, 0))->assertNotFound();
+            $this->postJson("$url/submit", [], $this->version($tuHeaders, 0))->assertNotFound();
+        }
+
+        $headers = $this->login($lpk);
+        $this->getJson(self::ROOT."/scopes/foundation/{$foundation->id}/schools/statuses", $headers)
+            ->assertOk()->assertJsonPath('total', 2)->assertJsonPath('data.0.status', 'unreviewed')
+            ->assertJsonMissingPath('data.0.draft')->assertJsonMissingPath('data.0.npsn');
+        $this->patchJson(self::ROOT."/scopes/school/{$one->id}/draft", $this->draft(), $this->version($headers, 0))->assertNotFound();
+        $this->patchJson(self::ROOT."/scopes/foundation/{$foundation->id}/draft", $this->draft(), $this->version($headers, 0))->assertOk();
+    }
+
+    public function test_multiple_independent_assignments_and_revocation_with_the_same_session(): void
+    {
+        $foundation = $this->foundation();
+        $school = $this->school('one', $foundation);
+        $admin = $this->supervisor();
+        $staff = $this->user();
+        $grant = $this->assign($staff, 'school', $school->id, $admin);
+        $this->assign($staff, 'foundation', $foundation->id, $admin);
+        $headers = $this->login($staff);
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertJsonCount(2, 'scopes');
+        $this->deleteJson(self::ROOT."/supervisor/memberships/{$grant->id}", [], $this->login($admin))->assertNoContent();
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertJsonCount(1, 'scopes');
+        $this->getJson(self::ROOT."/scopes/school/{$school->id}/profile", $headers)->assertNotFound();
+        $this->patchJson(self::ROOT."/scopes/school/{$school->id}/draft", $this->draft(), $this->version($headers, 0))->assertNotFound();
+        $this->getJson(self::ROOT."/scopes/foundation/{$foundation->id}/profile", $headers)->assertOk();
+    }
+
+    public function test_invite_expiry_reissue_revocation_and_no_web_delivery_secret(): void
+    {
+        $admin = $this->supervisor();
+        $school = $this->school('one');
+        $headers = $this->login($admin);
+        $path = self::ROOT.'/supervisor/invitations';
+        $payload = ['name' => 'Synthetic TU', 'email' => 'tu@example.test', 'kind' => 'school', 'id' => $school->id];
+        $this->postJson($path, $payload + ['role' => 'super_admin'], $headers)->assertUnprocessable();
+        $this->postJson($path, $payload + ['role' => 'foundation_admin'], $headers)->assertUnprocessable();
+        $this->postJson($path, array_replace($payload, ['email' => $admin->email]), $headers)->assertUnprocessable();
+        $this->postJson($path, array_replace($payload, ['email' => $this->user('adminmpkkaj@example.test')->email]), $headers)->assertUnprocessable();
+        $invite = $this->postJson($path, $payload, $headers)->assertCreated()->assertJsonMissingPath('token')->json('id');
+        $this->postJson($path, $payload, $headers)->assertConflict();
+
+        $service = app(Invitations::class);
+        $old = $service->issueForPrivateHandoff($admin, $invite);
+        $fresh = $service->issueForPrivateHandoff($admin, $invite);
+        $this->assertSame(hash('sha256', $fresh), StaffInvitation::findOrFail($invite)->token_digest);
+        $this->accept($old)->assertNotFound();
+        $this->travel(31)->minutes();
+        $this->accept($fresh)->assertNotFound();
+        $this->deleteJson("$path/$invite", [], $this->login($admin))->assertNoContent();
+        $this->accept($fresh)->assertNotFound();
+        $this->assertDatabaseHas('staff_audit_events', ['invitation_id' => $invite, 'action' => 'invitation.reissued']);
+        $this->assertDatabaseHas('staff_audit_events', ['invitation_id' => $invite, 'action' => 'invitation.revoked']);
+    }
+
+    public function test_new_invitation_is_one_time_and_does_not_verify_email_or_grant_a_panel_role(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $service = app(Invitations::class);
+        $invite = $service->prepare($admin, new Scope('school', $school->id), ['name' => 'Synthetic TU', 'email' => 'new-tu@example.test']);
+        $token = $service->issueForPrivateHandoff($admin, $invite->id);
+        $result = $this->accept($token)->assertCreated()->assertJsonPath('user.audience', 'staff');
+        $this->accept($token)->assertNotFound();
+        $staff = User::where('email', 'new-tu@example.test')->firstOrFail();
+        $this->assertNull($staff->email_verified_at);
+        $this->assertNull($staff->role);
+        $this->assertTrue(Hash::check(self::PASSWORD, $staff->password));
+        $this->assertFalse($staff->canAccessPanel(Filament::getPanel('admin')));
+        $this->assertDatabaseHas('staff_audit_events', ['invitation_id' => $invite->id, 'action' => 'invitation.accepted']);
+        $this->getJson(self::ROOT.'/me/scopes', $this->sessionHeaders($result->json()))->assertJsonCount(1, 'scopes');
+    }
+
+    public function test_existing_account_assignment_requires_its_own_session_without_password_reset(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $staff = $this->user();
+        $password = $staff->password;
+        $service = app(Invitations::class);
+        $invite = $service->prepare($admin, new Scope('school', $school->id), ['name' => $staff->name, 'email' => $staff->email]);
+        $token = $service->issueForPrivateHandoff($admin, $invite->id);
+        $this->accept($token)->assertForbidden();
+        $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token], $this->login($admin))->assertForbidden();
+        $headers = $this->login($staff);
+        $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token, 'password' => self::PASSWORD], $headers)->assertUnprocessable();
+        $result = $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token], $headers)->assertCreated();
+        $this->assertSame($password, $staff->refresh()->password);
+        $this->getJson(self::ROOT.'/me/scopes', $headers)->assertUnauthorized();
+        $this->getJson(self::ROOT.'/me/scopes', $this->sessionHeaders($result->json()))->assertJsonCount(1, 'scopes');
+    }
+
+    public function test_field_validation_and_conflicting_saves_from_independent_sessions(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $a = $this->user();
+        $b = $this->user();
+        $this->assign($a, 'school', $school->id, $admin);
+        $this->assign($b, 'school', $school->id, $admin);
+        $one = $this->login($a);
+        $two = $this->login($b);
+        $path = self::ROOT."/scopes/school/{$school->id}";
+        foreach (['npsn', 'foundation_id', 'is_published', 'verified_by', 'bank_account', 'role', 'dapo_snapshot', 'kode_mpk'] as $field) {
+            $this->patchJson("$path/draft", [$field => 'override'], $this->version($one, 0))->assertUnprocessable();
+        }
+        $this->patchJson("$path/draft", ['contact' => ['website' => 'javascript:alert(1)']], $this->version($one, 0))->assertUnprocessable();
+        $this->patchJson("$path/draft", ['about' => ['description' => '<script>invalid</script>']], $this->version($one, 0))->assertUnprocessable();
+        $this->patchJson("$path/draft", ['contact' => ['phone' => '0123']], $one)->assertStatus(428);
+        $this->patchJson("$path/draft", ['contact' => ['phone' => '0123']], $this->version($one, 0))
+            ->assertOk()->assertJsonPath('version', 1)->assertJsonPath('missing_for_submit.0', 'contact.address');
+        $this->patchJson("$path/draft", $this->draft(), $this->version($two, 0))->assertStatus(412);
+        $this->getJson("$path/preview", $two)->assertOk()->assertJsonPath('draft.contact.phone', '0123');
+        $this->assertDatabaseCount('organization_profiles', 1);
+    }
+
+    public function test_submission_feedback_resubmission_and_approval_preserve_public_records(): void
+    {
+        $foundation = $this->foundation();
+        $school = $this->school('one', $foundation);
+        $rawSchool = $school->refresh()->getRawOriginal();
+        $rawFoundation = $foundation->refresh()->getRawOriginal();
+        $admin = $this->supervisor();
+        $staff = $this->user();
+        $this->assign($staff, 'school', $school->id, $admin);
+        $this->assign($staff, 'foundation', $foundation->id, $admin);
+        $a = $this->login($staff);
+        $operator = $this->login($admin);
+        foreach (['school' => $school->id, 'foundation' => $foundation->id] as $kind => $id) {
+            $path = self::ROOT."/scopes/$kind/$id";
+            $review = self::ROOT."/supervisor/scopes/$kind/$id/review";
+            $key = ['Idempotency-Key' => 'synthetic-submission-'.$kind];
+            $this->patchJson("$path/draft", ['about' => ['description' => 'Incomplete']], $this->version($a, 0))->assertOk();
+            $this->postJson("$path/submit", [], $this->version($a, 1) + $key)->assertUnprocessable();
+            $this->patchJson("$path/draft", $this->draft(), $this->version($a, 1))->assertOk()->assertHeader('ETag', '"2"');
+            $this->postJson("$path/submit", [], $this->version($a, 2) + $key)->assertOk()->assertJsonPath('version', 3);
+            $this->postJson("$path/submit", [], $this->version($a, 2) + $key)->assertOk()->assertJsonPath('version', 3);
+            $this->postJson("$path/submit", [], $this->version($a, 3) + $key)->assertConflict();
+            $this->patchJson("$path/draft", $this->draft(), $this->version($a, 3))->assertConflict();
+            $this->postJson($review, ['decision' => 'needs_changes', 'feedback' => 'Confirm the contact.'], $this->version($operator, 3))
+                ->assertOk()->assertJsonPath('feedback', 'Confirm the contact.');
+            $this->getJson("$path/revisions", $a)->assertOk()->assertJsonPath('revisions.data.0.feedback', 'Confirm the contact.');
+            $this->patchJson("$path/draft", ['contact' => ['phone' => '123']], $this->version($a, 4))->assertOk()->assertJsonPath('version', 5);
+            $this->postJson("$path/submit", [], $this->version($a, 5) + ['Idempotency-Key' => 'synthetic-resubmission-'.$kind])->assertOk()->assertJsonPath('version', 6);
+            $this->postJson($review, ['decision' => 'approved', 'feedback' => 'Ready for a separate publication review.'], $this->version($operator, 6))
+                ->assertOk()->assertJsonPath('status', 'approved');
+        }
+        $this->assertDatabaseCount('organization_profiles', 2);
+        $this->assertDatabaseCount('profile_revisions', 8);
+        $this->assertSame('02123', ProfileRevision::where('status', 'submitted')->oldest('id')->firstOrFail()->snapshot['contact']['phone']);
+        $this->assertSame($rawSchool, $school->refresh()->getRawOriginal());
+        $this->assertSame($rawFoundation, $foundation->refresh()->getRawOriginal());
+        $this->getJson('/api/schools')->assertOk()->assertExactJson([])->assertHeader('X-EMPK-Publication', 'strict-v1');
+        $this->getJson('/api/foundations')->assertOk()->assertExactJson([]);
+        $this->getJson("/api/schools/{$school->slug}")->assertNotFound();
+        $this->getJson("/api/foundations/{$foundation->slug}")->assertNotFound();
+    }
+
+    public function test_invalid_invitation_attempts_are_throttled_without_caching(): void
+    {
+        $invalid = str_repeat('a', 64);
+        for ($attempt = 0; $attempt < 8; $attempt++) {
+            $this->accept($invalid)->assertNotFound();
+        }
+        $this->accept($invalid)->assertTooManyRequests()->assertHeaderContains('Cache-Control', 'no-store');
+    }
+
+    public function test_filament_prepares_an_invite_without_displaying_a_delivery_code(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $this->actingAs($admin);
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+        Livewire::test(ListStaffInvitations::class)
+            ->callAction('prepare', data: ['kind' => 'school', 'scope_id' => $school->id, 'name' => 'Synthetic operator', 'email' => 'fixture@example.test'])
+            ->assertHasNoActionErrors();
+        $invite = StaffInvitation::firstOrFail();
+        $this->assertSame($school->id, $invite->school_id);
+        $this->assertNull($invite->token_digest);
+        $this->artisan('staff:issue-invitation', ['invitation' => $invite->id, '--actor' => $admin->id, '--no-interaction' => true])
+            ->expectsOutput('A private interactive terminal is required.')
+            ->assertFailed();
+        $this->assertNull($invite->refresh()->token_digest);
+    }
+
+    private function school(string $slug, ?Foundation $foundation = null): School
+    {
+        return School::create(['nama' => 'Synthetic School '.$slug, 'slug' => 'test-'.$slug, 'jenjang' => 'SMA', 'npsn' => 'TEST-NPSN', 'foundation_id' => $foundation?->id]);
+    }
+
+    private function foundation(): Foundation
+    {
+        return Foundation::create(['name' => 'Synthetic Foundation', 'slug' => 'synthetic-lpk']);
+    }
+
+    private function supervisor(string $role = 'super_admin'): User
+    {
+        return User::factory()->create(['role' => $role, 'panel_activated_at' => now(), 'password' => Hash::make(self::PASSWORD)]);
+    }
+
+    private function user(?string $email = null): User
+    {
+        return User::factory()->unverified()->create(array_filter(['email' => $email, 'password' => Hash::make(self::PASSWORD)]));
+    }
+
+    private function assign(User $user, string $kind, int $id, User $admin): OrganizationMembership
+    {
+        $scope = new Scope($kind, $id);
+
+        return OrganizationMembership::create($scope->keys() + ['role' => $scope->role(), 'activated_at' => now(), 'user_id' => $user->id, 'granted_by' => $admin->id]);
+    }
+
+    private function headers(): array
+    {
+        return ['X-Staff-BFF-Key' => config('staff.bff_key'), 'Origin' => self::ORIGIN];
+    }
+
+    private function guest(): array
+    {
+        $csrf = $this->getJson(self::ROOT.'/csrf', $this->headers())->assertOk()->json('csrf');
+
+        return $this->headers() + ['X-Staff-CSRF' => $csrf];
+    }
+
+    private function login(User $user): array
+    {
+        $result = $this->postJson(self::ROOT.'/session', $this->credentials($user), $this->guest())->assertCreated()->json();
+
+        return $this->sessionHeaders($result);
+    }
+
+    private function credentials(User $user): array
+    {
+        return ['email' => $user->email, 'password' => self::PASSWORD];
+    }
+
+    private function sessionHeaders(array $result): array
+    {
+        return $this->headers() + ['Authorization' => 'Bearer '.$result['token'], 'X-Staff-CSRF' => $result['csrf']];
+    }
+
+    private function version(array $headers, int $version): array
+    {
+        return $headers + ['If-Match' => '"'.$version.'"'];
+    }
+
+    private function accept(string $token): \Illuminate\Testing\TestResponse
+    {
+        return $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token, 'password' => self::PASSWORD, 'password_confirmation' => self::PASSWORD], $this->guest());
+    }
+
+    private function draft(): array
+    {
+        return ['contact' => ['address' => 'Synthetic Address', 'phone' => '02123'], 'about' => ['description' => 'Synthetic profile', 'programs' => ['Program A']], 'facilities' => ['items' => ['Library']]];
+    }
+}
