@@ -122,7 +122,7 @@ final class Invitations
                 $session?->audience === 'staff' && $session->user_id === $target->id => 'matched',
                 default => 'sign_in',
             },
-        ];
+        ] + ($target === null ? ['email' => $invite->email] : []);
     }
 
     private function current(string $token, bool $lock = false): StaffInvitation

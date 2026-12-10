@@ -152,7 +152,8 @@ class StaffPortalTest extends TestCase
         $sessions = \App\Models\StaffSession::count();
         foreach (range(1, 2) as $open) {
             $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk()
-                ->assertJsonPath('account', 'new')->assertJsonPath('institution.kind', 'school')->assertDontSee($token);
+                ->assertJsonPath('account', 'new')->assertJsonPath('email', $email)
+                ->assertJsonPath('institution.kind', 'school')->assertDontSee($token);
         }
         $this->assertDatabaseMissing('users', ['email' => $email]);
         $this->assertDatabaseCount('staff_sessions', $sessions);
@@ -218,10 +219,12 @@ class StaffPortalTest extends TestCase
             'kind' => 'foundation', 'id' => $foundation->id, 'email' => $account->email, 'name' => $account->name,
         ], $this->login($admin) + ['Idempotency-Key' => 'existing-pilot-link'])->assertCreated();
         $token = substr($response->json('activation_url'), -64);
-        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk()->assertJsonPath('account', 'sign_in');
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk()
+            ->assertJsonPath('account', 'sign_in')->assertJsonMissingPath('email');
         $this->accept($token)->assertForbidden();
         $staff = $this->login($account);
-        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $staff)->assertOk()->assertJsonPath('account', 'matched');
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $staff)->assertOk()
+            ->assertJsonPath('account', 'matched')->assertJsonMissingPath('email');
         $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token, 'password' => 'Unwanted password change'], $staff)->assertUnprocessable();
         $session = $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token], $staff)->assertCreated()->json();
         $this->getJson(self::ROOT.'/me/scopes', $this->sessionHeaders($session))->assertOk()->assertJsonCount(2, 'scopes');
