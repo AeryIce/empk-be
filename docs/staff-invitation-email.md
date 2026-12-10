@@ -15,6 +15,8 @@ Untuk pengiriman, buat `Idempotency-Key` unik 16–80 karakter ASCII (huruf, ang
 
 Laravel menentukan `school_admin` atau `foundation_admin` dari `kind`. Body FE cukup mengirim jenis dan ID. Akun lama mempertahankan password, verifikasi email, dan penugasan sebelumnya. Kode baru berlaku 30 menit dan menggantikan kode lama. Kedaluwarsa, pencabutan, dan replay kode ditolak. Email berisi nama lembaga, label peran, tautan `/portal/undangan`, tanggal kedaluwarsa dan kode untuk disalin ke formulir. URL tidak membawa kode.
 
+Setelah percobaan email pertama tercatat, kode untuk undangan tersebut hanya dapat diterbitkan lewat pengiriman email. Operator tidak dapat menerbitkannya lewat perintah handoff terminal.
+
 Contoh respons supervisor setelah diterima SMTP.
 
 ~~~json

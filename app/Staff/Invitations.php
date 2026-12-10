@@ -56,7 +56,7 @@ final class Invitations
 
         return DB::transaction(function () use ($actor, $id) {
             $invite = $this->pending($id);
-            abort_if($this->settleInterruptedDelivery($invite)?->status === 'sending', 409, 'Email delivery is in progress.');
+            abort_if($invite->deliveries()->exists(), 409, 'Use email delivery for this invitation.');
 
             return $this->issuePendingCode($actor, $invite);
         }, 3);

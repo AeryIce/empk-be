@@ -341,6 +341,12 @@ class StaffPortalTest extends TestCase
             ->assertJsonPath('email_delivery.error', 'smtp_unavailable')->assertJsonPath('expires_at', null)->json('id');
         $this->postJson($route, $payload, $headers)->assertOk()->assertJsonPath('id', $id);
         $this->assertDatabaseCount('staff_invitation_deliveries', 1);
+        try {
+            app(Invitations::class)->issueForPrivateHandoff($admin, $id);
+            $this->fail('Email-managed invitations cannot issue a code through the terminal.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+            $this->assertSame(409, $error->getStatusCode());
+        }
         $this->assertNull(StaffInvitation::findOrFail($id)->token_digest);
         $this->assertDatabaseCount('organization_memberships', 0);
     }
