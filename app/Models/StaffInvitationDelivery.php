@@ -6,6 +6,8 @@ use Illuminate\Database\Eloquent\Model;
 
 class StaffInvitationDelivery extends Model
 {
+    public const MANUAL_LINK = 'manual_link';
+
     protected $guarded = ['id'];
 
     protected $hidden = ['request_digest'];

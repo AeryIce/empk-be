@@ -1,0 +1,22 @@
+# Tautan undangan petugas DEV
+
+Benito memilih satu lembaga dari `GET /supervisor/statuses?kind=school` atau `kind=foundation`, mengisi nama dan email penerima, lalu membuat tautan untuk dibagikan lewat pesan WhatsApp pribadi. Backend menurunkan peran `school_admin` atau `foundation_admin` dari jenis lembaga. Tautan berlaku 30 menit. Email undangan menjadi username petugas. Konfigurasi SMTP tidak diperlukan.
+
+Semua path upstream di bawah memakai prefix `/api/staff`. Gunakan BFF same-origin `/api/portal` dan autentikasi, Origin, CSRF, batas body, serta cookie yang dijelaskan di [kontrak P1](staff-portal-bff.md).
+
+| Metode dan path | Kontrak |
+| --- | --- |
+| `POST /supervisor/invitations/link` | Supervisor mengirim `{"kind":"school","id":488,"name":"Petugas Uji","email":"tu@example.test"}`. `201` berisi ringkasan undangan, `link_version`, `expires_at` dan `activation_url`. Duplikat mengembalikan `200` dengan `activation_url: null`. |
+| `GET /supervisor/invitations` | Daftar berhalaman. Tampilkan penerima, lembaga, status, dan kedaluwarsa. Pakai `id` dan `link_version` untuk tindakan. Undangan tautan memiliki `delivery: "manual_link"` dan `email_delivery.status: "not_sent"`. |
+| `POST /supervisor/invitations/{uuid}/link` | Supervisor mengirim `{"link_version":123}` dari ringkasan terakhir. `200` berisi tautan dan versi baru. Versi lama langsung gugur saat transaksi berhasil. Retry dengan key yang sama mengembalikan `200` dengan `activation_url: null`. |
+| `DELETE /supervisor/invitations/{uuid}` | Supervisor mencabut undangan `pending` atau `expired`. `204`. Penugasan yang sudah diterima dikelola melalui endpoint penugasan. |
+| `POST /invitations/check` | Kirim `{"token":"<nilai fragmen>"}` dengan CSRF tamu atau sesi. `200` berisi `institution.kind`, `institution.name`, `role`, `expires_at`, dan `account`. Nilai akun adalah `new`, `sign_in` atau `matched`. Pemeriksaan hanya membaca data undangan. |
+| `POST /invitations/accept` | `account: new` memakai CSRF tamu dan mengirim `token`, `password`, `password_confirmation`. `sign_in` meminta login dengan akun yang diundang. `matched` memakai sesi tersebut dan hanya mengirim `token`. `201` mengembalikan kredensial sesi Laravel hanya ke BFF dan ID penugasan. |
+
+`activation_url` terdiri dari origin HTTPS `STAFF_PORTAL_ORIGIN`, path `/portal/undangan`, dan fragmen `#token=...`. Ambil fragmen sebelum telemetry berjalan, pakai `history.replaceState` untuk menghapusnya, lalu simpan token dalam memori sampai alur selesai. Form login akun lama dapat berlangsung pada layar yang sama agar token tetap tersedia. Pemuatan halaman dan pratinjau WhatsApp menggunakan GET dan tidak mengonsumsi undangan. Simpan token dan password jauh dari log, tracing, analytics, pesan error, penyimpanan browser, dan URL selain fragmen awal. Tampilkan tombol salin tautan hanya saat `activation_url` berisi nilai. Pertahankan `Cache-Control: no-store, private`.
+
+BFF menukar respons penerimaan `201` menjadi cookie sesi HttpOnly sesuai alur login P1, merotasi cookie lama, dan mengembalikan data pengguna yang aman ke browser. Akun lama mempertahankan password dan penugasan sebelumnya. Aktivasi manual tidak menandai email sebagai terverifikasi. Jika aktivasi akun baru berhasil di server tetapi respons putus, tawarkan login dengan email undangan dan password yang baru dibuat.
+
+Kedua tindakan penerbitan membutuhkan `Idempotency-Key` unik 16–80 karakter ASCII (huruf, angka, `-`, `_`). Gunakan key yang sama saat mengulang permintaan yang responsnya putus. API tidak menyimpan tautan sehingga respons duplikat hanya membawa status. Bila tautan belum sempat disalin, muat ulang daftar dan pilih Buat ulang dengan key baru dan `link_version` terbaru. Permintaan yang memakai versi usang mendapat `409`. Untuk pindah dari email atau kode terminal ke tautan manual, cabut undangan lama dan buat undangan baru.
+
+`401` membutuhkan sesi supervisor, `403` berarti peran atau sesi akun tidak cocok, `404` berarti tautan/undangan tidak tersedia, `409` berarti versi atau identitas akun berubah atau kanal pengiriman bertentangan, `419` berarti Origin/CSRF gagal, `422` berarti input perlu diperbaiki, dan `429` mengikuti `Retry-After`. Link kedaluwarsa, dicabut, diganti, dan sudah digunakan sama-sama menghasilkan `404` saat diperiksa atau diajukan. Jika email baru terdaftar setelah undangan diterbitkan, supervisor perlu mencabut dan membuat undangan baru untuk akun tersebut.

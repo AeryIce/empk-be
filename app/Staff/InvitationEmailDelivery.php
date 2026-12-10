@@ -19,6 +19,7 @@ final class InvitationEmailDelivery
         $reservation = DB::transaction(function () use ($actor, $id, $digest, $resend) {
             $invite = $this->invites->pending($id);
             $latest = $this->invites->settleInterruptedDelivery($invite);
+            abort_if($latest?->status === StaffInvitationDelivery::MANUAL_LINK, 409, 'Use the manual link for this invitation.');
             if ($invite->deliveries()->where('request_digest', $digest)->exists()
                 || $latest?->status === 'sending'
                 || (! $resend && $latest?->status === 'provider_accepted')) {

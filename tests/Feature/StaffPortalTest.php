@@ -127,6 +127,109 @@ class StaffPortalTest extends TestCase
         $this->getJson(self::ROOT."/scopes/foundation/{$foundation->id}/profile", $headers)->assertOk();
     }
 
+    public function test_manual_link_opens_without_effect_and_activates_a_new_school_account_once(): void
+    {
+        config(['mail.default' => 'log']);
+        $school = $this->school('pilot');
+        $admin = $this->supervisor();
+        $headers = $this->login($admin) + ['Idempotency-Key' => 'manual-school-create'];
+        $base = self::ROOT.'/supervisor/invitations';
+        $email = 'pilot-link@example.test';
+        $payload = ['kind' => 'school', 'id' => $school->id, 'email' => $email, 'name' => 'Pilot school staff'];
+        $created = $this->postJson("$base/link", $payload, $headers)->assertCreated()
+            ->assertJsonPath('role', 'school_admin')->assertJsonPath('delivery', 'manual_link')
+            ->assertJsonPath('email_delivery.status', 'not_sent')->assertHeaderContains('Cache-Control', 'no-store');
+        $id = $created->json('id');
+        $url = $created->json('activation_url');
+        $this->assertMatchesRegularExpression('~^https://portal\.example\.test/portal/undangan#token=[a-f0-9]{64}$~', $url);
+        $token = substr(parse_url($url, PHP_URL_FRAGMENT), strlen('token='));
+        $this->assertSame(hash('sha256', $token), StaffInvitation::findOrFail($id)->token_digest);
+        $this->postJson("$base/link", $payload, $headers)->assertOk()->assertJsonPath('id', $id)->assertJsonPath('activation_url', null);
+        $this->postJson("$base/link", $payload, array_replace($headers, ['Idempotency-Key' => 'another-create-key']))
+            ->assertOk()->assertJsonPath('id', $id)->assertJsonPath('activation_url', null);
+        $this->postJson("$base/$id/send", ['resend' => true], $headers)->assertConflict();
+        $this->getJson($base, $headers)->assertOk()->assertJsonMissingPath('data.0.activation_url')->assertDontSee($token);
+        $sessions = \App\Models\StaffSession::count();
+        foreach (range(1, 2) as $open) {
+            $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk()
+                ->assertJsonPath('account', 'new')->assertJsonPath('institution.kind', 'school')->assertDontSee($token);
+        }
+        $this->assertDatabaseMissing('users', ['email' => $email]);
+        $this->assertDatabaseCount('staff_sessions', $sessions);
+        $this->assertDatabaseCount('organization_memberships', 0);
+        $this->assertNull(StaffInvitation::findOrFail($id)->consumed_at);
+        $result = $this->accept($token)->assertCreated()->assertJsonPath('user.audience', 'staff');
+        $this->getJson(self::ROOT.'/me/scopes', $this->sessionHeaders($result->json()))->assertOk()->assertJsonCount(1, 'scopes');
+        $this->accept($token)->assertNotFound();
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertNotFound();
+        $account = User::where('email', $email)->sole();
+        $this->assertNull($account->email_verified_at);
+        $this->assertNull($account->role);
+        $this->getJson(self::ROOT.'/me/scopes', $this->login($account))->assertOk();
+        $this->assertDatabaseCount('staff_invitations', 1);
+        $this->assertDatabaseCount('organization_memberships', 1);
+    }
+
+    public function test_manual_foundation_link_versions_revocation_and_expiry(): void
+    {
+        $foundation = $this->foundation();
+        $admin = $this->supervisor();
+        $headers = $this->login($admin);
+        $base = self::ROOT.'/supervisor/invitations';
+        $payload = ['kind' => 'foundation', 'id' => $foundation->id, 'email' => 'pilot-lpk@example.test', 'name' => 'Pilot LPK staff'];
+        $staff = $this->user();
+        $this->assign($staff, 'foundation', $foundation->id, $admin);
+        $this->postJson("$base/link", $payload, $this->login($staff) + ['Idempotency-Key' => 'unauthorized-create'])->assertForbidden();
+        $this->postJson("$base/link", $payload + ['role' => 'super_admin'], $headers + ['Idempotency-Key' => 'wrong-role-create'])->assertUnprocessable();
+        $a = $this->postJson("$base/link", $payload, $headers + ['Idempotency-Key' => 'create-foundation-key'])->assertCreated()
+            ->assertJsonPath('role', 'foundation_admin')->json();
+        $path = "$base/{$a['id']}/link";
+        $version = ['link_version' => $a['link_version']];
+        $replacement = $headers + ['Idempotency-Key' => 'replace-foundation-key'];
+        $b = $this->postJson($path, $version, $replacement)->assertOk()->json();
+        $this->postJson($path, $version, $replacement)->assertOk()->assertJsonPath('activation_url', null);
+        $this->postJson($path, $version, $headers + ['Idempotency-Key' => 'stale-foundation-key'])->assertConflict();
+        $this->accept(substr($a['activation_url'], -64))->assertNotFound();
+        $token = substr($b['activation_url'], -64);
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk();
+        $this->travel(31)->minutes();
+        $this->accept($token)->assertNotFound();
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertNotFound();
+        $headers = $this->login($admin);
+        $c = $this->postJson($path, ['link_version' => $b['link_version']], $headers + ['Idempotency-Key' => 'replace-expired-key'])->assertOk()->json();
+        $this->deleteJson("$base/{$a['id']}", [], $headers)->assertNoContent();
+        $this->accept(substr($c['activation_url'], -64))->assertNotFound();
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => substr($c['activation_url'], -64)], $this->guest())->assertNotFound();
+        $this->postJson("$base/link", $payload, $headers + ['Idempotency-Key' => 'create-foundation-key'])->assertOk()
+            ->assertJsonPath('id', $a['id'])->assertJsonPath('status', 'revoked')->assertJsonPath('activation_url', null);
+        $this->assertDatabaseCount('staff_invitations', 1);
+        $this->assertDatabaseCount('staff_invitation_deliveries', 3);
+    }
+
+    public function test_manual_link_adds_one_foundation_scope_to_the_matching_existing_account(): void
+    {
+        $admin = $this->supervisor();
+        $school = $this->school('pilot');
+        $foundation = $this->foundation();
+        $account = $this->user();
+        $this->assign($account, 'school', $school->id, $admin);
+        $originalPassword = $account->password;
+        $response = $this->postJson(self::ROOT.'/supervisor/invitations/link', [
+            'kind' => 'foundation', 'id' => $foundation->id, 'email' => $account->email, 'name' => $account->name,
+        ], $this->login($admin) + ['Idempotency-Key' => 'existing-pilot-link'])->assertCreated();
+        $token = substr($response->json('activation_url'), -64);
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $this->guest())->assertOk()->assertJsonPath('account', 'sign_in');
+        $this->accept($token)->assertForbidden();
+        $staff = $this->login($account);
+        $this->postJson(self::ROOT.'/invitations/check', ['token' => $token], $staff)->assertOk()->assertJsonPath('account', 'matched');
+        $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token, 'password' => 'Unwanted password change'], $staff)->assertUnprocessable();
+        $session = $this->postJson(self::ROOT.'/invitations/accept', ['token' => $token], $staff)->assertCreated()->json();
+        $this->getJson(self::ROOT.'/me/scopes', $this->sessionHeaders($session))->assertOk()->assertJsonCount(2, 'scopes');
+        $this->getJson(self::ROOT.'/me/scopes', $staff)->assertUnauthorized();
+        $this->assertSame($originalPassword, $account->refresh()->password);
+        $this->assertDatabaseCount('organization_memberships', 2);
+    }
+
     public function test_invite_expiry_reissue_revocation_and_no_web_delivery_secret(): void
     {
         $admin = $this->supervisor();
