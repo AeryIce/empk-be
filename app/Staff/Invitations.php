@@ -4,6 +4,7 @@ namespace App\Staff;
 
 use App\Models\OrganizationMembership;
 use App\Models\StaffInvitation;
+use App\Models\StaffInvitationDelivery;
 use App\Models\StaffSession;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
@@ -14,7 +15,7 @@ final class Invitations
 {
     public function __construct(private PortalAccess $access) {}
 
-    public function prepare(User $actor, Scope $scope, array $input): StaffInvitation
+    public function prepare(User $actor, Scope $scope, array $input, bool $reusePending = false): StaffInvitation
     {
         $this->requireSupervisor($actor);
         $scope->identity();
@@ -24,7 +25,7 @@ final class Invitations
         abort_unless($this->access->isStaffAccount($target ?? new User(['name' => $data['name'], 'email' => $email])),
             422, 'Choose an eligible individual staff account.');
 
-        return DB::transaction(function () use ($actor, $scope, $data, $email, $target) {
+        return DB::transaction(function () use ($actor, $scope, $data, $email, $target, $reusePending) {
             if ($target) {
                 $target = User::whereKey($target->id)->lockForUpdate()->firstOrFail();
                 abort_unless($this->access->isStaffAccount($target) && $target->id !== $actor->id, 422, 'Choose an eligible individual staff account.');
@@ -38,7 +39,11 @@ final class Invitations
                 'target_user_id' => $target?->id,
                 'issued_by' => $actor->id,
             ]);
-            abort_unless($invitation->wasRecentlyCreated, 409, 'A pending invitation already exists. Reissue or revoke it.');
+            if (! $invitation->wasRecentlyCreated) {
+                abort_unless($reusePending, 409, 'A pending invitation already exists. Reissue or revoke it.');
+
+                return $invitation;
+            }
             $this->audit($actor, 'invitation.prepared', $invitation);
 
             return $invitation;
@@ -51,12 +56,9 @@ final class Invitations
 
         return DB::transaction(function () use ($actor, $id) {
             $invite = $this->pending($id);
-            $token = bin2hex(random_bytes(32));
-            $action = $invite->token_digest ? 'invitation.reissued' : 'invitation.issued';
-            $invite->update(['token_digest' => hash('sha256', $token), 'expires_at' => now()->addMinutes(30)]);
-            $this->audit($actor, $action, $invite);
+            abort_if($this->settleInterruptedDelivery($invite)?->status === 'sending', 409, 'Email delivery is in progress.');
 
-            return $token;
+            return $this->issuePendingCode($actor, $invite);
         }, 3);
     }
 
@@ -88,7 +90,7 @@ final class Invitations
                 abort_unless($target->wasRecentlyCreated && $this->access->isStaffAccount($target), 409, 'Ask MPK to reissue the invitation.');
             }
 
-            $scope = $invite->school_id ? new Scope('school', $invite->school_id) : new Scope('foundation', $invite->foundation_id);
+            $scope = $invite->scope();
             $membership = OrganizationMembership::where('user_id', $target->id)->where($scope->keys())->lockForUpdate()->first();
             abort_if($membership && $membership->revoked_at === null, 409, 'Assignment already active.');
             $membership ??= new OrganizationMembership($scope->keys() + ['user_id' => $target->id]);
@@ -148,9 +150,30 @@ final class Invitations
         return $accounts->first();
     }
 
-    private function pending(string $id): StaffInvitation
+    public function pending(string $id): StaffInvitation
     {
         return StaffInvitation::whereKey($id)->whereNotNull('pending_key')->lockForUpdate()->firstOrFail();
+    }
+
+    public function issuePendingCode(User $actor, StaffInvitation $invite): string
+    {
+        $token = bin2hex(random_bytes(32));
+        $action = $invite->token_digest ? 'invitation.reissued' : 'invitation.issued';
+        $invite->update(['token_digest' => hash('sha256', $token), 'expires_at' => now()->addMinutes(30)]);
+        $this->audit($actor, $action, $invite);
+
+        return $token;
+    }
+
+    public function settleInterruptedDelivery(StaffInvitation $invite): ?StaffInvitationDelivery
+    {
+        $latest = $invite->latestDelivery()->first();
+        if ($latest?->isInterrupted()) {
+            $latest->update(['status' => 'failed', 'error_code' => 'delivery_interrupted']);
+            $invite->update(['token_digest' => null, 'expires_at' => null]);
+        }
+
+        return $latest;
     }
 
     private function invalidate(StaffInvitation $invite): void

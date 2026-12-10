@@ -13,6 +13,8 @@ use App\Staff\Invitations;
 use App\Staff\Scope;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Mail\MailManager;
+use Illuminate\Mail\Transport\ArrayTransport;
 use Illuminate\Support\Facades\Hash;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -280,6 +282,169 @@ class StaffPortalTest extends TestCase
             ->expectsOutput('A private interactive terminal is required.')
             ->assertFailed();
         $this->assertNull($invite->refresh()->token_digest);
+    }
+
+    public function test_send_requires_an_active_supervisor_and_a_key(): void
+    {
+        $school = $this->school('one');
+        $admin = $this->supervisor();
+        $staff = $this->user();
+        $this->assign($staff, 'school', $school->id, $admin);
+        $payload = ['name' => 'Synthetic recipient', 'email' => 'mail-test@example.test', 'kind' => 'school', 'id' => $school->id, 'send' => true];
+        $route = self::ROOT.'/supervisor/invitations';
+        $staffHeaders = $this->login($staff);
+        $adminHeaders = $this->login($admin);
+        $this->postJson($route, $payload, $staffHeaders + ['Idempotency-Key' => 'send-fixture-key-00'])->assertForbidden();
+        $this->postJson($route, $payload, $adminHeaders)->assertUnprocessable();
+        $this->postJson($route, $payload + ['role' => 'super_admin'], $adminHeaders + ['Idempotency-Key' => 'send-fixture-key-00'])->assertUnprocessable();
+        $invite = $this->postJson($route, array_replace($payload, ['send' => false]), $adminHeaders)->assertCreated()->json('id');
+        $this->postJson("$route/$invite/send", [], $staffHeaders + ['Idempotency-Key' => 'send-fixture-key-00'])->assertForbidden();
+        $this->assertDatabaseCount('staff_invitation_deliveries', 0);
+    }
+
+    public function test_email_is_private_and_double_click_does_not_send_twice(): void
+    {
+        $school = $this->school('one');
+        $transport = $this->smtpFixture();
+        $admin = $this->supervisor();
+        $headers = $this->login($admin) + ['Idempotency-Key' => 'first-mail-attempt-key'];
+        $route = self::ROOT.'/supervisor/invitations';
+        $payload = ['name' => 'Synthetic recipient', 'email' => 'mail-test@example.test', 'kind' => 'school', 'id' => $school->id, 'send' => true];
+        $result = $this->postJson($route, $payload, $headers)->assertCreated()
+            ->assertJsonPath('status', 'pending')->assertJsonPath('role', 'school_admin')
+            ->assertJsonPath('email_delivery.status', 'provider_accepted')->assertHeaderContains('Cache-Control', 'no-store');
+        $id = $result->json('id');
+        $this->postJson($route, $payload, $headers)->assertOk()->assertJsonPath('id', $id);
+        $this->postJson("$route/$id/send", [], $this->login($admin) + ['Idempotency-Key' => 'extra-mail-attempt-key'])->assertOk();
+        $this->assertCount(1, $transport->messages());
+        $code = $this->mailCode($transport, 'mail-test@example.test', 'Synthetic School one', 'Petugas TU Sekolah');
+        $this->assertStringNotContainsString($code, $result->getContent());
+        $this->getJson($route, $headers)->assertOk()->assertJsonPath('data.0.email_delivery.status', 'provider_accepted')->assertDontSee($code);
+        $this->assertSame(hash('sha256', $code), StaffInvitation::findOrFail($id)->token_digest);
+        $this->accept($code)->assertCreated()->assertJsonPath('user.audience', 'staff');
+        $this->accept($code)->assertNotFound();
+        $this->getJson($route, $headers)->assertOk()->assertJsonPath('data.0.status', 'accepted');
+        $this->assertDatabaseCount('organization_memberships', 1);
+        $this->assertDatabaseHas('users', ['email' => 'mail-test@example.test', 'email_verified_at' => null, 'role' => null]);
+    }
+
+    public function test_smtp_unavailable_keeps_pending_and_does_not_generate_a_code(): void
+    {
+        config(['mail.default' => 'log']);
+        $admin = $this->supervisor();
+        $foundation = $this->foundation();
+        $headers = $this->login($admin) + ['Idempotency-Key' => 'disabled-mail-attempt'];
+        $route = self::ROOT.'/supervisor/invitations';
+        $payload = ['name' => 'Synthetic recipient', 'email' => 'mail-test@example.test', 'kind' => 'foundation', 'id' => $foundation->id, 'send' => true];
+        $id = $this->postJson($route, $payload, $headers)->assertCreated()
+            ->assertJsonPath('status', 'pending')->assertJsonPath('email_delivery.status', 'failed')
+            ->assertJsonPath('email_delivery.error', 'smtp_unavailable')->assertJsonPath('expires_at', null)->json('id');
+        $this->postJson($route, $payload, $headers)->assertOk()->assertJsonPath('id', $id);
+        $this->assertDatabaseCount('staff_invitation_deliveries', 1);
+        $this->assertNull(StaffInvitation::findOrFail($id)->token_digest);
+        $this->assertDatabaseCount('organization_memberships', 0);
+    }
+
+    public function test_failed_transport_and_resend_preserve_the_existing_accounts_other_scope(): void
+    {
+        $admin = $this->supervisor();
+        $school = $this->school('one');
+        $foundation = $this->foundation();
+        $staff = $this->user();
+        $password = $staff->password;
+        $this->assign($staff, 'school', $school->id, $admin);
+        $transport = $this->smtpFixture(throws: true);
+        $route = self::ROOT.'/supervisor/invitations';
+        $a = $this->login($admin);
+        $payload = ['name' => $staff->name, 'email' => $staff->email, 'kind' => 'foundation', 'id' => $foundation->id, 'send' => true];
+        $id = $this->postJson($route, $payload, $a + ['Idempotency-Key' => 'failed-first-attempt'])->assertCreated()
+            ->assertJsonPath('email_delivery.error', 'transport_error')->assertDontSee('Transport detail sentinel')->json('id');
+        $this->assertCount(0, $transport->messages());
+        $this->assertNull(StaffInvitation::findOrFail($id)->token_digest);
+
+        $transport = $this->smtpFixture();
+        $this->postJson("$route/$id/send", [], $a + ['Idempotency-Key' => 'retry-after-failure'])->assertOk()
+            ->assertJsonPath('email_delivery.status', 'provider_accepted');
+        $previous = $this->mailCode($transport, $staff->email, $foundation->name, 'Petugas Yayasan / LPK');
+        $this->assertStringContainsString('Masuk dengan akun eMPK', $transport->messages()->last()->getOriginalMessage()->getTextBody());
+        $this->postJson("$route/$id/send", ['resend' => true], $a + ['Idempotency-Key' => 'new-resend-attempt-1'])->assertTooManyRequests()->assertHeader('Retry-After', '30');
+        $this->travel(31)->seconds();
+        $this->postJson("$route/$id/send", ['resend' => true], $a + ['Idempotency-Key' => 'new-resend-attempt-1'])->assertOk();
+        $current = $this->mailCode($transport, $staff->email, $foundation->name, 'Petugas Yayasan / LPK');
+        $this->assertNotSame($previous, $current);
+        $this->accept($previous)->assertNotFound();
+        $this->accept($current)->assertForbidden();
+        $this->postJson(self::ROOT.'/invitations/accept', ['token' => $current], $this->login($staff))->assertCreated();
+        $this->assertSame($password, $staff->refresh()->password);
+        $this->getJson(self::ROOT.'/me/scopes', $this->login($staff))->assertJsonCount(2, 'scopes');
+        $this->assertDatabaseCount('organization_memberships', 2);
+    }
+
+    public function test_interrupted_attempt_can_be_reissued_then_revoked(): void
+    {
+        $admin = $this->supervisor();
+        $school = $this->school('one');
+        $header = $this->login($admin);
+        $route = self::ROOT.'/supervisor/invitations';
+        $payload = ['name' => 'Synthetic recipient', 'email' => 'mail-interrupted@example.test', 'kind' => 'school', 'id' => $school->id];
+        $id = $this->postJson($route, $payload, $header)->assertCreated()->json('id');
+        $invite = StaffInvitation::findOrFail($id);
+        $oldCode = app(Invitations::class)->issueForPrivateHandoff($admin, $id);
+        $attempt = $invite->deliveries()->create(['requested_by' => $admin->id, 'request_digest' => hash('sha256', 'interrupted-attempt-1'), 'status' => 'sending']);
+        $this->postJson("$route/$id/send", ['resend' => true], $header + ['Idempotency-Key' => 'interrupted-attempt-2'])
+            ->assertAccepted()->assertJsonPath('email_delivery.status', 'sending');
+        $this->travel(4)->minutes();
+        $this->getJson($route, $header)->assertOk()->assertJsonPath('data.0.email_delivery.error', 'delivery_interrupted');
+        $transport = $this->smtpFixture();
+        $this->postJson("$route/$id/send", ['resend' => true], $header + ['Idempotency-Key' => 'interrupted-attempt-2'])->assertOk();
+        $this->assertSame('failed', $attempt->refresh()->status);
+        $this->accept($oldCode)->assertNotFound();
+        $code = $this->mailCode($transport, $payload['email'], 'Synthetic School one', 'Petugas TU Sekolah');
+        $this->deleteJson("$route/$id", [], $header)->assertNoContent();
+        $this->accept($code)->assertNotFound();
+        $this->getJson($route, $header)->assertOk()->assertJsonPath('data.0.status', 'revoked')
+            ->assertJsonPath('data.0.email_delivery.status', 'provider_accepted');
+    }
+
+    private function smtpFixture(bool $throws = false): ArrayTransport
+    {
+        config([
+            'mail.default' => 'smtp',
+            'mail.from.address' => 'sender@smtp.example.test',
+            'mail.mailers.smtp.host' => 'smtp.example.test',
+            'mail.mailers.smtp.port' => 587,
+            'mail.mailers.smtp.scheme' => 'smtp',
+            'mail.mailers.smtp.url' => null,
+            'mail.mailers.smtp.username' => 'synthetic',
+            'mail.mailers.smtp.password' => 'synthetic',
+        ]);
+        $transport = new ArrayTransport;
+        app(MailManager::class)->extend('smtp', function (array $config) use ($transport, $throws) {
+            $this->assertSame(true, $config['require_tls']);
+            $this->assertSame(true, $config['verify_peer']);
+            $this->assertSame(12, $config['timeout']);
+            if ($throws) {
+                throw new \RuntimeException('Transport detail sentinel');
+            }
+
+            return $transport;
+        });
+
+        return $transport;
+    }
+
+    private function mailCode(ArrayTransport $transport, string $recipient, string $institution, string $role): string
+    {
+        $message = $transport->messages()->last()->getOriginalMessage();
+        $this->assertSame([$recipient], array_map(fn ($address) => $address->getAddress(), $message->getTo()));
+        $body = $message->getTextBody();
+        $this->assertStringContainsString('Lembaga: '.$institution, $body);
+        $this->assertStringContainsString('Peran: '.$role, $body);
+        $this->assertStringContainsString('Buka '.self::ORIGIN.'/portal/undangan'."\n", $body);
+        $this->assertStringContainsString('Kode berlaku selama 30 menit', $body);
+        $this->assertSame(1, preg_match('/^Kode sekali pakai: ([a-f0-9]{64})$/m', $body, $match));
+
+        return $match[1];
     }
 
     private function school(string $slug, ?Foundation $foundation = null): School

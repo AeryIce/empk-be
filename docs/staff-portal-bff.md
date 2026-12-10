@@ -1,5 +1,7 @@
 # P1 staff portal backend and BFF contract
 
+See the [staff email invitation contract](staff-invitation-email.md) for the supervisor send and resend endpoints.
+
 The pilot uses the existing canonical School and Foundation IDs. Drafts start empty with status `unreviewed`. The registry contributes read-only identity and links. Six new tables record sessions, assignments, invitations, current drafts, revision events, and invitation/assignment audit events. The migration has no registry backfill. Public directory policy and `strict-v1` routes are inherited from P0.
 
 ## Session and transport
