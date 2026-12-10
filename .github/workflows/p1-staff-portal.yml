@@ -2,7 +2,7 @@ name: P1 staff portal verification
 
 on:
   pull_request:
-    branches: [review/issue-12-13-self-service]
+    branches: [review/issue-12-13-self-service, feat/p1-staff-portal-be-mvp]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -16,7 +16,8 @@ jobs:
   portal:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'feat/p1-staff-portal-be-mvp'
+      (github.event.pull_request.head.ref == 'feat/p1-staff-portal-be-mvp' ||
+       github.event.pull_request.head.ref == 'feat/p1-staff-email-invitations')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

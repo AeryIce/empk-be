@@ -11,6 +11,7 @@ Route::prefix('staff')->group(function () {
     Route::middleware([StaffGateway::class.':optional', 'throttle:staff-entry'])->group(function () {
         Route::get('/csrf', [SessionController::class, 'csrf']);
         Route::post('/session', [SessionController::class, 'store']);
+        Route::post('/invitations/check', [InvitationController::class, 'check']);
         Route::post('/invitations/accept', [InvitationController::class, 'accept']);
     });
 
@@ -36,6 +37,9 @@ Route::prefix('staff')->group(function () {
         Route::delete('/memberships/{membership}', [InvitationController::class, 'revokeMembership'])->whereNumber('membership');
         Route::get('/invitations', [InvitationController::class, 'index']);
         Route::post('/invitations', [InvitationController::class, 'store']);
+        Route::post('/invitations/link', [InvitationController::class, 'createLink']);
+        Route::post('/invitations/{invitation}/link', [InvitationController::class, 'replaceLink'])->whereUuid('invitation');
+        Route::post('/invitations/{invitation}/send', [InvitationController::class, 'send'])->whereUuid('invitation');
         Route::delete('/invitations/{invitation}', [InvitationController::class, 'revoke'])->whereUuid('invitation');
 
         Route::prefix('/scopes/{kind}/{id}')->where(['kind' => 'school|foundation', 'id' => '[1-9][0-9]{0,17}'])

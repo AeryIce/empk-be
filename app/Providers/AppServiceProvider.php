@@ -14,8 +14,8 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
-use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\URL;
+use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -47,7 +47,8 @@ class AppServiceProvider extends ServiceProvider
             if ($request->isMethod('POST')) {
                 $field = $request->is('api/staff/session') ? 'email' : 'token';
                 $value = $request->input($field);
-                $limits[] = Limit::perMinute(8)->by($field.':'.hash('sha256', is_string($value) ? strtolower($value) : 'invalid'));
+                $bucket = $request->is('api/staff/invitations/check') ? 'invite-check' : $field;
+                $limits[] = Limit::perMinute(8)->by($bucket.':'.hash('sha256', is_string($value) ? strtolower($value) : 'invalid'));
             }
 
             return $limits;
